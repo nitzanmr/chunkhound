@@ -45,6 +45,7 @@ from chunkhound.providers.database.serial_executor import (
     _executor_local,
     track_operation,
 )
+from chunkhound.providers.database.turbovec_index import TurboVecIndexCache
 
 # Type hinting only
 if TYPE_CHECKING:
@@ -229,6 +230,19 @@ class DuckDBProvider(SerialDatabaseProvider):
                 "temp_drop_s": 0.0,
             }
         }
+        self._turbovec_enabled = os.getenv("CHUNKHOUND_TURBOVEC_ENABLED", "0") == "1"
+        self._turbovec_cache = (
+            TurboVecIndexCache(
+                bit_width=int(os.getenv("CHUNKHOUND_TURBOVEC_BIT_WIDTH", "4"))
+            )
+            if self._turbovec_enabled
+            else None
+        )
+
+    def _clear_turbovec_cache(self) -> None:
+        """Invalidate optional TurboVec indexes after embedding mutations."""
+        if self._turbovec_cache is not None:
+            self._turbovec_cache.clear()
 
     def _create_connection(self) -> Any:
         """Create and return a DuckDB connection.
@@ -1518,11 +1532,15 @@ class DuckDBProvider(SerialDatabaseProvider):
             return
 
         placeholders = ", ".join(["?"] * len(chunk_ids))
+        deleted_any = False
         for table_name in self._executor_get_all_embedding_tables(conn, state):
-            conn.execute(
+            result = conn.execute(
                 f"DELETE FROM {table_name} WHERE chunk_id IN ({placeholders})",
                 chunk_ids,
             )
+            deleted_any = deleted_any or result.rowcount != 0
+        if deleted_any:
+            self._clear_turbovec_cache()
 
     def _executor_get_embedding_row_ids_by_chunk_ids(
         self, conn: Any, state: dict[str, Any], chunk_ids: list[int]
@@ -1556,7 +1574,11 @@ class DuckDBProvider(SerialDatabaseProvider):
             return
 
         placeholders = ", ".join(["?"] * len(row_ids))
-        conn.execute(f"DELETE FROM {table_name} WHERE id IN ({placeholders})", row_ids)
+        result = conn.execute(
+            f"DELETE FROM {table_name} WHERE id IN ({placeholders})", row_ids
+        )
+        if result.rowcount != 0:
+            self._clear_turbovec_cache()
 
     def _executor_delete_chunk_ids_in_active_transaction(
         self,
@@ -2631,6 +2653,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 "Embedding upsert completed without a stored row for "
                 f"{table_name} ({embedding.chunk_id}, {embedding.provider}, {embedding.model})"
             )
+        self._clear_turbovec_cache()
         return int(result[0])
 
     def insert_embeddings_batch(
@@ -2724,6 +2747,7 @@ class DuckDBProvider(SerialDatabaseProvider):
                 self._executor_commit_transaction(conn, state, True)
                 transaction_started = False
 
+            self._clear_turbovec_cache()
             return total_inserted
         except Exception:
             if transaction_started and state.get("transaction_active", False):
@@ -2960,6 +2984,102 @@ class DuckDBProvider(SerialDatabaseProvider):
 
         return normalized
 
+    def _executor_hydrate_turbovec_semantic_results(
+        self, conn: Any, matches: list[tuple[int, float]]
+    ) -> list[dict[str, Any]]:
+        if not matches:
+            return []
+
+        chunk_ids = [chunk_id for chunk_id, _ in matches]
+        placeholders = ", ".join(["?"] * len(chunk_ids))
+        rows = conn.execute(
+            f"""
+            SELECT
+                c.id as chunk_id,
+                c.symbol,
+                c.code,
+                c.chunk_type,
+                c.start_line,
+                c.end_line,
+                f.path as file_path,
+                f.language,
+                c.metadata
+            FROM chunks c
+            JOIN files f ON c.file_id = f.id
+            WHERE c.id IN ({placeholders})
+            """,
+            chunk_ids,
+        ).fetchall()
+        rows_by_id = {int(row[0]): row for row in rows}
+
+        result_list = []
+        for chunk_id, similarity in matches:
+            row = rows_by_id.get(chunk_id)
+            if row is None:
+                continue
+            result_list.append(
+                {
+                    "chunk_id": row[0],
+                    "symbol": row[1],
+                    "content": row[2],
+                    "chunk_type": row[3],
+                    "start_line": row[4],
+                    "end_line": row[5],
+                    "file_path": row[6],
+                    "language": row[7],
+                    "similarity": similarity,
+                    "metadata": json.loads(row[8]) if row[8] else {},
+                }
+            )
+        return result_list
+
+    def _executor_hydrate_turbovec_embedding_results(
+        self, conn: Any, matches: list[tuple[int, float]]
+    ) -> list[dict[str, Any]]:
+        if not matches:
+            return []
+
+        chunk_ids = [chunk_id for chunk_id, _ in matches]
+        placeholders = ", ".join(["?"] * len(chunk_ids))
+        rows = conn.execute(
+            f"""
+            SELECT
+                c.id as chunk_id,
+                c.symbol,
+                c.code,
+                c.chunk_type,
+                c.start_line,
+                c.end_line,
+                f.path as file_path,
+                f.language
+            FROM chunks c
+            JOIN files f ON c.file_id = f.id
+            WHERE c.id IN ({placeholders})
+            """,
+            chunk_ids,
+        ).fetchall()
+        rows_by_id = {int(row[0]): row for row in rows}
+
+        result_list = []
+        for chunk_id, similarity in matches:
+            row = rows_by_id.get(chunk_id)
+            if row is None:
+                continue
+            result_list.append(
+                {
+                    "chunk_id": row[0],
+                    "name": row[1],
+                    "content": row[2],
+                    "chunk_type": row[3],
+                    "start_line": row[4],
+                    "end_line": row[5],
+                    "file_path": row[6],
+                    "language": row[7],
+                    "score": similarity,
+                }
+            )
+        return result_list
+
     def search_semantic(
         self,
         query_embedding: list[float],
@@ -3019,6 +3139,33 @@ class DuckDBProvider(SerialDatabaseProvider):
                     "has_more": False,
                     "total": 0,
                 }
+
+            if threshold is None and self._turbovec_cache is not None:
+                turbovec_result = self._turbovec_cache.search(
+                    conn,
+                    table_name,
+                    query_dims,
+                    query_embedding,
+                    provider,
+                    model,
+                    limit=page_size,
+                    offset=offset,
+                    path_filter=normalized_path,
+                )
+                if turbovec_result is not None:
+                    matches, total_count = turbovec_result
+                    result_list = self._executor_hydrate_turbovec_semantic_results(
+                        conn, matches
+                    )
+                    return result_list, {
+                        "offset": offset,
+                        "page_size": page_size,
+                        "has_more": offset + page_size < total_count,
+                        "next_offset": offset + page_size
+                        if offset + page_size < total_count
+                        else None,
+                        "total": total_count,
+                    }
 
             # Build query with dimension-specific table
             query = f"""
@@ -3461,6 +3608,23 @@ class DuckDBProvider(SerialDatabaseProvider):
 
             # Build path filter condition
             normalized_path = self._validate_and_normalize_path_filter(path_filter)
+            if threshold is None and self._turbovec_cache is not None:
+                turbovec_result = self._turbovec_cache.search(
+                    conn,
+                    table_name,
+                    query_dims,
+                    query_embedding,
+                    provider,
+                    model,
+                    limit=limit,
+                    path_filter=normalized_path,
+                )
+                if turbovec_result is not None:
+                    matches, _ = turbovec_result
+                    return self._executor_hydrate_turbovec_embedding_results(
+                        conn, matches
+                    )
+
             path_condition = ""
             query_params = [query_embedding, provider, model, limit]
 

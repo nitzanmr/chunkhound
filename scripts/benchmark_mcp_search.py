@@ -17,6 +17,7 @@ import os
 import statistics
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,13 @@ SEMANTIC_QUERIES = [
 # ────────────────────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class SearchRunConfig:
+    key: str
+    label: str
+    env: dict[str, str]
+
+
 class BenchmarkStartupError(RuntimeError):
     """Raised when the benchmark cannot establish a valid MCP search session."""
 
@@ -60,14 +68,39 @@ def _launch_args() -> tuple[str, ...]:
     return ("uv", "run", "chunkhound", "mcp", "stdio")
 
 
-async def _launch_mcp_server(cwd: Path) -> asyncio.subprocess.Process:
+def _semantic_run_configs() -> list[SearchRunConfig]:
+    bit_width = os.getenv("CHUNKHOUND_BENCHMARK_TURBOVEC_BIT_WIDTH", "4")
+    return [
+        SearchRunConfig(
+            key="duckdb",
+            label="semantic duckdb",
+            env={"CHUNKHOUND_TURBOVEC_ENABLED": "0"},
+        ),
+        SearchRunConfig(
+            key=f"turbovec-q{bit_width}",
+            label=f"semantic turbovec q{bit_width}",
+            env={
+                "CHUNKHOUND_TURBOVEC_ENABLED": "1",
+                "CHUNKHOUND_TURBOVEC_BIT_WIDTH": bit_width,
+            },
+        ),
+    ]
+
+
+async def _launch_mcp_server(
+    cwd: Path, env_overrides: dict[str, str] | None = None
+) -> asyncio.subprocess.Process:
+    env = get_safe_subprocess_env(os.environ.copy())
+    if env_overrides:
+        env.update(env_overrides)
+
     return await create_subprocess_exec_safe(
         *_launch_args(),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=str(cwd),
-        env=get_safe_subprocess_env(os.environ.copy()),
+        env=env,
     )
 
 
@@ -174,30 +207,37 @@ def _pct(data: list[float], p: float) -> float:
 
 def _print_block(label: str, times: list[float]) -> None:
     print(
-        f"  {label:<18}  "
+        f"  {label:<22}  "
         f"mean={statistics.mean(times):6.1f}ms  "
-        f"p50={_pct(times,50):6.1f}ms  "
-        f"p95={_pct(times,95):6.1f}ms  "
-        f"p99={_pct(times,99):6.1f}ms  "
+        f"p50={_pct(times, 50):6.1f}ms  "
+        f"p95={_pct(times, 95):6.1f}ms  "
+        f"p99={_pct(times, 99):6.1f}ms  "
         f"n={len(times)}"
     )
 
 
-async def main() -> None:
-    cwd = Path.cwd()
-    print(f"Target directory : {cwd}")
-    print(f"Warmup / measured: {WARMUP_RUNS} / {MEASURED_RUNS} runs per query\n")
-    print("Note: benchmark numbers are advisory measurements for this machine only.\n")
+def _speedup(baseline: list[float], candidate: list[float], percentile: float) -> float:
+    candidate_pct = _pct(candidate, percentile)
+    if candidate_pct == 0:
+        return float("inf")
+    return _pct(baseline, percentile) / candidate_pct
 
-    proc = await _launch_mcp_server(cwd)
+
+async def _measure_mcp_session(
+    cwd: Path,
+    *,
+    env_overrides: dict[str, str] | None = None,
+    include_regex: bool = False,
+    semantic_label: str = "Semantic",
+) -> tuple[list[str], list[float], list[float]]:
+    proc = await _launch_mcp_server(cwd, env_overrides=env_overrides)
 
     client = SubprocessJsonRpcClient(proc)
     await client.start()
 
     try:
-        print("Connecting to MCP server…")
         available = await _handshake(client)
-        print(f"Search types available: {available}\n")
+        print(f"Search types available: {available}")
         print(
             f"Settling for {SETTLE_DELAY:.1f}s before steady-state measurements...\n"
         )
@@ -207,63 +247,111 @@ async def main() -> None:
         semantic_flat: list[float] = []
         runs_label = f"{WARMUP_RUNS}+{MEASURED_RUNS}"
 
-        if "regex" in available:
-            print(f"Regex  ({len(REGEX_QUERIES)} queries × {runs_label})…")
+        if include_regex and "regex" in available:
+            print(f"Regex  ({len(REGEX_QUERIES)} queries x {runs_label})...")
             r = await _run_queries(client, REGEX_QUERIES, "regex")
             for q, times in r.items():
                 print(f"  '{q}': p50={_pct(times, 50):.1f}ms")
                 regex_flat.extend(times)
 
         if "semantic" in available:
-            print(f"\nSemantic ({len(SEMANTIC_QUERIES)} queries × {runs_label})…")
+            print(
+                f"\n{semantic_label} ({len(SEMANTIC_QUERIES)} queries x "
+                f"{runs_label})..."
+            )
             s = await _run_queries(client, SEMANTIC_QUERIES, "semantic")
             for q, times in s.items():
                 print(f"  '{q}': p50={_pct(times, 50):.1f}ms")
                 semantic_flat.extend(times)
 
-        # ── summary ─────────────────────────────────────────────────────────
-        print("\n" + "=" * 72)
-        print("RESULTS")
-        print("=" * 72)
-        if regex_flat:
-            _print_block("regex", regex_flat)
-        if semantic_flat:
-            _print_block("semantic", semantic_flat)
-
-        # ── suggested ProvenAtScale values ──────────────────────────────────
-        print("\n" + "─" * 72)
-        print("Suggested ProvenAtScale.astro data-target values (manual input only)")
-        print("(bar labels represent codebase scale, not validated claim evidence)")
-        print("─" * 72)
-
-        if regex_flat:
-            r_p50 = round(_pct(regex_flat, 50))
-            regex_p50 = _pct(regex_flat, 50)
-            print(
-                f'  1K files  row  → data-target="{r_p50}"   '
-                f"(regex p50 = {regex_p50:.1f}ms)"
-            )
-        if semantic_flat:
-            s_p50 = round(_pct(semantic_flat, 50))
-            s_p95 = round(_pct(semantic_flat, 95))
-            semantic_p50 = _pct(semantic_flat, 50)
-            semantic_p95 = _pct(semantic_flat, 95)
-            print(
-                f'  50K files row  → data-target="{s_p50}"  '
-                f"(semantic p50 = {semantic_p50:.1f}ms)"
-            )
-            print(
-                f'  50M+ LOC  row  → data-target="{s_p95}"  '
-                f"(semantic p95 = {semantic_p95:.1f}ms)"
-            )
-
-        print()
-        print("These are measurements on THIS machine against THIS codebase.")
-        print("Use them as local guidance only, then validate any public scale claims")
-        print("with independent evidence before updating site copy.")
-
+        return available, regex_flat, semantic_flat
     finally:
         await client.close()
+
+
+async def main() -> None:
+    cwd = Path.cwd()
+    print(f"Target directory : {cwd}")
+    print(f"Warmup / measured: {WARMUP_RUNS} / {MEASURED_RUNS} runs per query\n")
+    print("Note: benchmark numbers are advisory measurements for this machine only.\n")
+
+    baseline = _semantic_run_configs()[0]
+    print(f"Connecting to MCP server ({baseline.label})...")
+    _available, regex_flat, semantic_duckdb = await _measure_mcp_session(
+        cwd,
+        env_overrides=baseline.env,
+        include_regex=True,
+        semantic_label="Semantic DuckDB",
+    )
+
+    semantic_by_run: dict[str, list[float]] = {baseline.label: semantic_duckdb}
+
+    for run in _semantic_run_configs()[1:]:
+        print("\n" + "-" * 72)
+        print(f"Connecting to MCP server ({run.label})...")
+        _available, _regex_unused, semantic_times = await _measure_mcp_session(
+            cwd,
+            env_overrides=run.env,
+            include_regex=False,
+            semantic_label=run.label.title(),
+        )
+        semantic_by_run[run.label] = semantic_times
+
+    print("\n" + "=" * 72)
+    print("RESULTS")
+    print("=" * 72)
+    if regex_flat:
+        _print_block("regex", regex_flat)
+    for label, times in semantic_by_run.items():
+        if times:
+            _print_block(label, times)
+
+    comparison_candidates = [
+        (label, times)
+        for label, times in semantic_by_run.items()
+        if label != baseline.label and times and semantic_duckdb
+    ]
+    if comparison_candidates:
+        print("\n" + "-" * 72)
+        print("Turbo quant comparison vs DuckDB semantic baseline")
+        print("-" * 72)
+        for label, times in comparison_candidates:
+            print(
+                f"  {label:<22}  "
+                f"p50_speedup={_speedup(semantic_duckdb, times, 50):5.2f}x  "
+                f"p95_speedup={_speedup(semantic_duckdb, times, 95):5.2f}x"
+            )
+
+    print("\n" + "-" * 72)
+    print("Suggested ProvenAtScale.astro data-target values (manual input only)")
+    print("(bar labels represent codebase scale, not validated claim evidence)")
+    print("-" * 72)
+
+    if regex_flat:
+        r_p50 = round(_pct(regex_flat, 50))
+        regex_p50 = _pct(regex_flat, 50)
+        print(
+            f'  1K files  row  -> data-target="{r_p50}"   '
+            f"(regex p50 = {regex_p50:.1f}ms)"
+        )
+    if semantic_duckdb:
+        s_p50 = round(_pct(semantic_duckdb, 50))
+        s_p95 = round(_pct(semantic_duckdb, 95))
+        semantic_p50 = _pct(semantic_duckdb, 50)
+        semantic_p95 = _pct(semantic_duckdb, 95)
+        print(
+            f'  50K files row  -> data-target="{s_p50}"  '
+            f"(DuckDB semantic p50 = {semantic_p50:.1f}ms)"
+        )
+        print(
+            f'  50M+ LOC  row  -> data-target="{s_p95}"  '
+            f"(DuckDB semantic p95 = {semantic_p95:.1f}ms)"
+        )
+
+    print()
+    print("These are measurements on THIS machine against THIS codebase.")
+    print("Use them as local guidance only, then validate any public scale claims")
+    print("with independent evidence before updating site copy.")
 
 
 def _run_cli() -> None:

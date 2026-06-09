@@ -64,12 +64,17 @@ async def test_launch_mcp_server_uses_safe_subprocess_helper(
     )
 
     cwd = Path("/tmp/chunkhound-benchmark")
-    proc = await benchmark_mcp_search._launch_mcp_server(cwd)
+    proc = await benchmark_mcp_search._launch_mcp_server(
+        cwd, env_overrides={"CHUNKHOUND_TURBOVEC_ENABLED": "1"}
+    )
 
     assert proc is not None
     assert observed["args"] == benchmark_mcp_search._launch_args()
     assert observed["kwargs"]["cwd"] == str(cwd)
-    assert observed["kwargs"]["env"] == {"SAFE_ENV": "1"}
+    assert observed["kwargs"]["env"] == {
+        "SAFE_ENV": "1",
+        "CHUNKHOUND_TURBOVEC_ENABLED": "1",
+    }
     assert observed["kwargs"]["stdin"] is asyncio.subprocess.PIPE
     assert observed["kwargs"]["stdout"] is asyncio.subprocess.PIPE
     assert observed["kwargs"]["stderr"] is asyncio.subprocess.PIPE
@@ -97,8 +102,11 @@ def test_run_cli_exits_nonzero_when_search_tool_missing(
 ) -> None:
     events: list[str] = []
 
-    async def fake_launch_mcp_server(_cwd: Path) -> _FakeProcess:
+    async def fake_launch_mcp_server(
+        _cwd: Path, env_overrides: dict[str, str] | None = None
+    ) -> _FakeProcess:
         events.append("launch")
+        assert env_overrides == {"CHUNKHOUND_TURBOVEC_ENABLED": "0"}
         return _FakeProcess()
 
     class FakeClient:
@@ -136,12 +144,30 @@ def test_run_cli_exits_nonzero_when_search_tool_missing(
     assert "'search' tool not found" in capsys.readouterr().err
 
 
+def test_semantic_run_configs_compare_duckdb_and_turbovec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CHUNKHOUND_BENCHMARK_TURBOVEC_BIT_WIDTH", "2")
+
+    configs = benchmark_mcp_search._semantic_run_configs()
+
+    assert [config.key for config in configs] == ["duckdb", "turbovec-q2"]
+    assert configs[0].env == {"CHUNKHOUND_TURBOVEC_ENABLED": "0"}
+    assert configs[1].env == {
+        "CHUNKHOUND_TURBOVEC_ENABLED": "1",
+        "CHUNKHOUND_TURBOVEC_BIT_WIDTH": "2",
+    }
+
+
 def test_main_settles_before_running_queries(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     events: list[str] = []
 
-    async def fake_launch_mcp_server(_cwd: Path) -> _FakeProcess:
+    async def fake_launch_mcp_server(
+        _cwd: Path, env_overrides: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        events.append(f"launch:{env_overrides}")
         return _FakeProcess()
 
     class FakeClient:
@@ -156,7 +182,7 @@ def test_main_settles_before_running_queries(
 
     async def fake_handshake(_client: Any) -> list[str]:
         events.append("handshake")
-        return ["regex"]
+        return ["regex", "semantic"]
 
     async def fake_settle_before_measurement(
         *_args: Any, **_kwargs: Any
@@ -183,5 +209,24 @@ def test_main_settles_before_running_queries(
 
     asyncio.run(benchmark_mcp_search.main())
 
-    assert events == ["start", "handshake", "settle", "run:regex", "close"]
-    assert "manual input only" in capsys.readouterr().out
+    assert events == [
+        "launch:{'CHUNKHOUND_TURBOVEC_ENABLED': '0'}",
+        "start",
+        "handshake",
+        "settle",
+        "run:regex",
+        "run:semantic",
+        "close",
+        (
+            "launch:{'CHUNKHOUND_TURBOVEC_ENABLED': '1', "
+            "'CHUNKHOUND_TURBOVEC_BIT_WIDTH': '4'}"
+        ),
+        "start",
+        "handshake",
+        "settle",
+        "run:semantic",
+        "close",
+    ]
+    output = capsys.readouterr().out
+    assert "Turbo quant comparison" in output
+    assert "manual input only" in output
